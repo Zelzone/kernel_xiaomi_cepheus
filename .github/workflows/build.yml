@@ -172,6 +172,26 @@ jobs:
                   print('uid_policy.c does not use __poll_t, nothing to do')
           PY
 
+          # XTurbo 树里 fs/read_write.c 的 ksu_handle_sys_read 是旧版 3 参数签名（sidex15 fork），
+          # 官方 UAPI7 版是 void ksu_handle_sys_read(unsigned int fd)（1 参数），改成新签名。
+          python3 - <<'PY'
+          import os, re
+          p = 'fs/read_write.c'
+          if os.path.exists(p):
+              s = open(p, encoding='utf-8').read()
+              s2 = re.sub(r'extern[^;]*ksu_handle_sys_read\s*\([^;]*\);',
+                          'extern void ksu_handle_sys_read(unsigned int fd);', s)
+              s2 = re.sub(r'ksu_handle_sys_read\s*\(\s*fd\s*,[^)]*\)',
+                          'ksu_handle_sys_read(fd)', s2)
+              if s2 != s:
+                  open(p, 'w', encoding='utf-8').write(s2)
+                  print('patched fs/read_write.c ksu_handle_sys_read -> 1-arg (UAPI7 API)')
+              else:
+                  print('fs/read_write.c ksu_handle_sys_read already compatible')
+          else:
+              print('fs/read_write.c not found, skip')
+          PY
+
           # XTurbo 树里 drivers/kernelsu 是指向 ../KernelSU/kernel 的符号链接（submodule 在 tarball 里是空的），
           # 这里改成指向我们 clone 的 KernelSU-Next/kernel
           rm -f drivers/kernelsu
@@ -212,6 +232,19 @@ jobs:
             scripts/config --file out/.config -d KSU_SUSFS
           fi
           make O=out ARCH=arm64 olddefconfig
+          # cepheus_stock_defconfig 里没写 LITTLE/BIG/PRIME_CPU_MASK（Kconfig 里是无默认值的 int），
+          # olddefconfig 会留下 `CONFIG_xxx=` 空值；下一步 make 的 silentoldconfig 会把空值当非法值并
+          # "aborted!" 退出（1 秒内 Build kernel 失败）。这里把所有空值 int 补成 0 再 olddefconfig。
+          echo "--- fix empty-valued CONFIG_* symbols in .config ---"
+          EMPTY_OPTS=$(grep -oE '^CONFIG_[A-Za-z0-9_]+=$' out/.config | sed 's/=$//; s/^CONFIG_//' | sort -u)
+          if [ -n "$EMPTY_OPTS" ]; then
+            echo "empty symbols: $EMPTY_OPTS"
+            for opt in $EMPTY_OPTS; do
+              scripts/config --file out/.config --set-val "$opt" 0
+            done
+            make O=out ARCH=arm64 olddefconfig
+          fi
+          grep -nE '^CONFIG_[A-Za-z0-9_]+=$' out/.config && { echo "ERROR: still empty CONFIG values"; exit 1; } || true
           grep -q '^CONFIG_KSU=y' out/.config || { echo "CONFIG_KSU missing after olddefconfig"; exit 1; }
           grep -q '^CONFIG_KSU_MANUAL_HOOK=y' out/.config || { echo "CONFIG_KSU_MANUAL_HOOK missing after olddefconfig"; exit 1; }
           grep -E '^CONFIG_KSU|^CONFIG_KSU_SUSFS|^CONFIG_KPROBES|^CONFIG_LOCALVERSION|^CONFIG_MEMCG|^CONFIG_HZ_|^CONFIG_MODULE_SIG|^CONFIG_SDCARD_FS|^CONFIG_MILLET' out/.config || true
@@ -235,10 +268,20 @@ jobs:
         if: failure()
         run: |
           if [ -f build.log ]; then
-            echo "===== error lines ====="
-            grep -nE "error:|fatal error|undefined reference|No rule to make|Error [0-9]|not found" build.log | head -60 || true
-            echo "===== last 60 lines ====="
-            tail -60 build.log || true
+            {
+              echo "### Build errors"
+              echo '```'
+              grep -nE "error:|fatal error|undefined reference|No rule to make|Error [0-9]|not found|WARNING: .*KernelSU" build.log | head -80 || true
+              echo '```'
+              echo "### First 80 lines"
+              echo '```'
+              head -80 build.log || true
+              echo '```'
+              echo "### Last 40 lines"
+              echo '```'
+              tail -40 build.log || true
+              echo '```'
+            } | tee -a "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Upload build log (on failure)
