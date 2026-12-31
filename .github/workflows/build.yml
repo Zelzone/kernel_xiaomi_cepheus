@@ -1,0 +1,284 @@
+name: Build XTurbo cepheus 4.14.357 + KernelSU-Next UAPI7 (AnyKernel3)
+
+# 适用仓库：fork 自 https://github.com/Xirudly/kernel_xiaomi_cepheus 的 16-ksun_susfs 分支
+# 说明：
+#   - 这棵树就是 MIUI 14 ROM 里 XTurbo 内核的源码线（含 techpack / mihw / MILLET / SDCARD_FS 等 MIUI 需要的驱动与配置）
+#   - defconfig 用 cepheus_stock_defconfig（与 ROM 里 v2.4 内核内嵌配置一致：-perf / MEMCG=y / HZ_100 / SMACK / SDCARD_FS）
+#   - KernelSU-Next 换成官方 legacy 分支 aff55cb1（UAPI 7），适配你那个 UAPI 7 管理器
+#   - 本树内核态 SUSFS 是 v2.3.0，与 UAPI7 用的 SUSFS 2.4.0 胶水不匹配；use_susfs 默认 no（workflow 会自动检测版本，不是 2.4.0 就强制关掉）
+
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig:
+        description: "defconfig（MIUI 用 cepheus_stock_defconfig；LineageOS/AOSP 可试 cepheus_defconfig）"
+        required: true
+        default: "cepheus_stock_defconfig"
+      android_version:
+        description: "AnyKernel3 supported.versions（留空=不检查安卓版本）"
+        required: true
+        default: "12 - 13"
+      ksu_ref:
+        description: "KernelSU-Next legacy 分支 commit（UAPI 7）"
+        required: true
+        default: "aff55cb161b41be6668079b32db9b8609c7640fa"
+      use_susfs:
+        description: "是否尝试 SUSFS（内核态须为 SUSFS 2.4.0 才会生效；XTurbo 树是 2.3.0，保持 no）"
+        required: true
+        default: "no"
+      kernel_string:
+        description: "刷入时显示的内核名"
+        required: true
+        default: "XTurbo Cepheus 4.14.357 KSUN-Next UAPI7"
+      zip_name:
+        description: "输出 zip 文件名(不含 .zip)"
+        required: true
+        default: "XTurbo_cepheus_4.14.357_KSUN_AK3"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - name: Download kernel source tarball
+        run: |
+          curl -fL --retry 5 --retry-delay 5 -o src.tar.gz \
+            "https://codeload.github.com/${{ github.repository }}/tar.gz/${{ github.sha }}"
+          ls -lh src.tar.gz
+          tar -xzf src.tar.gz --strip-components=1
+          rm -f src.tar.gz
+          rm -rf out
+          echo "--- fix host tool link vars (4.14 Makefile.host uses HOSTLOADLIBES_) ---"
+          grep -rl "HOSTLDLIBS_" scripts/ 2>/dev/null | tee /tmp/hostldlibs.txt || true
+          if [ -s /tmp/hostldlibs.txt ]; then
+            xargs -r sed -i 's/HOSTLDLIBS_/HOSTLOADLIBES_/g' < /tmp/hostldlibs.txt
+            grep -n "HOSTLOADLIBES_dtc" scripts/dtc/Makefile || true
+          fi
+          echo "--- source root ---"
+          ls | head -20
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo apt-get clean
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev zip unzip cpio \
+            libyaml-dev pkg-config python2 \
+            python3 make gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Fetch clang r416183b (LineageOS prebuilt)
+        run: |
+          git clone --depth=1 -b lineage-20.0 \
+            https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b \
+            "$RUNNER_TEMP/clang"
+          echo "$RUNNER_TEMP/clang/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/clang/bin/clang" --version
+
+      - name: Ensure KernelSU-Next is populated (legacy, UAPI 7)
+        env:
+          KSU_REF: ${{ inputs.ksu_ref }}
+          USE_SUSFS: ${{ inputs.use_susfs }}
+        run: |
+          echo "::group::clone KernelSU-Next legacy"
+          rm -rf KernelSU-Next
+          git clone --depth=1 -b legacy https://github.com/KernelSU-Next/KernelSU-Next.git KernelSU-Next
+          if ! git -C KernelSU-Next checkout "$KSU_REF" 2>/dev/null; then
+            git -C KernelSU-Next fetch --depth=1 origin "$KSU_REF" || true
+            git -C KernelSU-Next checkout "$KSU_REF" || echo "WARN: stay on legacy HEAD"
+          fi
+          echo "--- KernelSU-Next uapi ---"
+          grep -n "KERNEL_SU_UAPI_VERSION" KernelSU-Next/uapi/supercall.h || true
+
+          # 内核树里自带的 SUSFS 版本（XTurbo 16-ksun_susfs 是 v2.3.0）
+          KERNEL_SUSFS_VER="none"
+          if [ -f include/linux/susfs.h ]; then
+            KERNEL_SUSFS_VER=$(grep -oE 'SUSFS_VERSION "v[0-9.]+"' include/linux/susfs.h | head -1 | grep -oE 'v[0-9.]+' || echo "unknown")
+          fi
+          echo "kernel-side SUSFS version: ${KERNEL_SUSFS_VER}"
+
+          if [ "${USE_SUSFS:-no}" = "yes" ] && [ "${KERNEL_SUSFS_VER}" = "v2.4.0" ] \
+             && [ -f "$PWD/KernelSU-Next-susfs-2.4.0-uapi7.patch" ] \
+             && git -C KernelSU-Next apply --check "$PWD/KernelSU-Next-susfs-2.4.0-uapi7.patch" 2>/dev/null; then
+            git -C KernelSU-Next apply "$PWD/KernelSU-Next-susfs-2.4.0-uapi7.patch"
+            echo "susfs UAPI7 patch applied"
+          else
+            if [ "${USE_SUSFS:-no}" = "yes" ]; then
+              echo "WARN: 内核态 SUSFS 版本为 ${KERNEL_SUSFS_VER}（需要 v2.4.0）或补丁缺失/打不上，本次按无 SUSFS 编译"
+            else
+              echo "SUSFS disabled by input use_susfs=no"
+            fi
+          fi
+          if [ -f "$PWD/KernelSU-Next-quiet-logs.patch" ] && git -C KernelSU-Next apply --check "$PWD/KernelSU-Next-quiet-logs.patch" 2>/dev/null; then
+            git -C KernelSU-Next apply "$PWD/KernelSU-Next-quiet-logs.patch"
+          else
+            echo "quiet-logs patch skipped (not uploaded or not applicable)"
+          fi
+          echo "::endgroup::"
+
+          # 4.14 compat: kernel/policy/uid_policy.c (new in UAPI 7) uses __poll_t / EPOLLIN
+          # without the <4.16 shims that infra/event_queue.h has.
+          python3 - <<'PY'
+          import os
+          p = 'KernelSU-Next/kernel/policy/uid_policy.c'
+          if not os.path.exists(p):
+              print('uid_policy.c not present, skip compat fix')
+          else:
+              s = open(p, encoding='utf-8').read()
+              if 'typedef unsigned int __poll_t;' in s:
+                  print('uid_policy.c compat shim already present')
+              elif '__poll_t' in s:
+                  anchor = '#include <linux/uaccess.h>\n'
+                  shim = (anchor
+                          + '\n#include <linux/version.h>\n'
+                          + '#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 16, 0)\n'
+                          + 'typedef unsigned int __poll_t;\n'
+                          + '#ifndef EPOLLIN\n#define EPOLLIN POLLIN\n#endif\n'
+                          + '#ifndef EPOLLRDNORM\n#define EPOLLRDNORM POLLRDNORM\n#endif\n'
+                          + '#endif\n')
+                  if anchor in s:
+                      s = s.replace(anchor, shim, 1)
+                      open(p, 'w', encoding='utf-8').write(s)
+                      print('patched uid_policy.c for kernel < 4.16 (__poll_t / EPOLLIN)')
+                  else:
+                      print('WARN: uid_policy.c anchor not found, compat shim NOT applied')
+              else:
+                  print('uid_policy.c does not use __poll_t, nothing to do')
+          PY
+
+          # XTurbo 树里 drivers/kernelsu 是指向 ../KernelSU/kernel 的符号链接（submodule 在 tarball 里是空的），
+          # 这里改成指向我们 clone 的 KernelSU-Next/kernel
+          rm -f drivers/kernelsu
+          ln -s ../KernelSU-Next/kernel drivers/kernelsu
+          ls -ld drivers/kernelsu
+          echo "--- drivers/Makefile / Kconfig wiring ---"
+          grep -n "kernelsu" drivers/Makefile drivers/Kconfig || true
+          echo "--- KernelSU-Next uapi ---"
+          grep -n "KERNEL_SU_UAPI_VERSION" KernelSU-Next/uapi/supercall.h || true
+          if grep -q "KSU_SUSFS" KernelSU-Next/kernel/Kconfig; then
+            echo "SUSFS=yes" >> "$GITHUB_ENV"
+          else
+            echo "SUSFS=no" >> "$GITHUB_ENV"
+          fi
+          ls KernelSU-Next/kernel | head
+
+      - name: Configure defconfig
+        env:
+          DEFCONFIG: ${{ inputs.defconfig }}
+          ARCH: arm64
+          SUBARCH: arm64
+          LLVM: "1"
+          CC: clang
+          CROSS_COMPILE: aarch64-linux-gnu-
+        run: |
+          make O=out ARCH=arm64 "${DEFCONFIG}"
+          if ! grep -q '^CONFIG_KSU=y' out/.config; then
+            echo "CONFIG_KSU not enabled in defconfig, enabling..."
+            scripts/config --file out/.config -e KSU
+          fi
+          # 4.14 没有可用的 KPROBES hook，强制手动 hook
+          scripts/config --file out/.config -e KSU_MANUAL_HOOK
+          if [ "${SUSFS:-no}" = "no" ]; then
+            echo "Disabling CONFIG_KSU_SUSFS* (kernel-side SUSFS 版本不匹配或未启用)"
+            for opt in $(grep -oE 'CONFIG_KSU_SUSFS[A-Z0-9_]*' out/.config | sort -u); do
+              scripts/config --file out/.config -d "${opt#CONFIG_}"
+            done
+            scripts/config --file out/.config -d KSU_SUSFS
+          fi
+          make O=out ARCH=arm64 olddefconfig
+          grep -q '^CONFIG_KSU=y' out/.config || { echo "CONFIG_KSU missing after olddefconfig"; exit 1; }
+          grep -q '^CONFIG_KSU_MANUAL_HOOK=y' out/.config || { echo "CONFIG_KSU_MANUAL_HOOK missing after olddefconfig"; exit 1; }
+          grep -E '^CONFIG_KSU|^CONFIG_KSU_SUSFS|^CONFIG_KPROBES|^CONFIG_LOCALVERSION|^CONFIG_MEMCG|^CONFIG_HZ_|^CONFIG_MODULE_SIG|^CONFIG_SDCARD_FS|^CONFIG_MILLET' out/.config || true
+
+      - name: Build kernel
+        env:
+          ARCH: arm64
+          SUBARCH: arm64
+          LLVM: "1"
+          CC: clang
+          CROSS_COMPILE: aarch64-linux-gnu-
+          KSU_VERSION_OVERRIDE: "33322"
+          KSU_VERSION_TAG_OVERRIDE: "v3.4.2-legacy"
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" O=out ARCH=arm64 \
+            CC=clang AR=llvm-ar LD=ld.lld NM=llvm-nm \
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip 2>&1 | tee build.log
+
+      - name: Show build errors
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            echo "===== error lines ====="
+            grep -nE "error:|fatal error|undefined reference|No rule to make|Error [0-9]|not found" build.log | head -60 || true
+            echo "===== last 60 lines ====="
+            tail -60 build.log || true
+          fi
+
+      - name: Upload build log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Verify Image.gz-dtb
+        run: ls -lh out/arch/arm64/boot/Image.gz-dtb
+
+      - name: Package with AnyKernel3
+        env:
+          ANDROID_VERSION: ${{ inputs.android_version }}
+          KERNEL_STRING: ${{ inputs.kernel_string }}
+          ZIP_NAME: ${{ inputs.zip_name }}
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          rm -rf ak3/modules ak3/patch ak3/ramdisk ak3/.github ak3/README.md
+          cat > ak3/anykernel.sh <<'AKEOF'
+          properties() { '
+          kernel.string=KERNEL_STRING_PLACEHOLDER
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=cepheus
+          device.name2=Cepheus
+          device.name3=cepheus-user
+          device.name4=Mi 9
+          device.name5=Mi9
+          supported.versions=ANDROID_VERSION_PLACEHOLDER
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          BLOCK=auto;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          AKEOF
+          sed -i "s|KERNEL_STRING_PLACEHOLDER|${KERNEL_STRING}|g" ak3/anykernel.sh
+          sed -i "s|ANDROID_VERSION_PLACEHOLDER|${ANDROID_VERSION}|g" ak3/anykernel.sh
+          cp out/arch/arm64/boot/Image.gz-dtb ak3/
+          cd ak3
+          zip -r9 "../${ZIP_NAME}.zip" *
+          cd ..
+          ls -lh "${ZIP_NAME}.zip"
+
+      - name: Upload AK3 zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.zip_name }}
+          path: ${{ inputs.zip_name }}.zip
+          if-no-files-found: error
+          retention-days: 14
