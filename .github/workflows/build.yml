@@ -10,6 +10,14 @@ name: Build XTurbo cepheus 4.14.357 + KernelSU-Next UAPI7 (AnyKernel3)
 on:
   workflow_dispatch:
     inputs:
+      source_repo:
+        description: "实际编译的内核源码仓库（不用改：直接拉上游 Xirudly 的 16-ksun_susfs 分支，fork 里只需要放本 workflow）"
+        required: true
+        default: "Xirudly/kernel_xiaomi_cepheus"
+      source_ref:
+        description: "内核源码分支/commit（必须是带 KernelSU/SUSFS 接线的 16-ksun_susfs，不要用 16）"
+        required: true
+        default: "16-ksun_susfs"
       defconfig:
         description: "defconfig（MIUI 用 cepheus_stock_defconfig；LineageOS/AOSP 可试 cepheus_defconfig）"
         required: true
@@ -41,13 +49,27 @@ jobs:
     timeout-minutes: 180
     steps:
       - name: Download kernel source tarball
+        env:
+          SOURCE_REPO: ${{ inputs.source_repo }}
+          SOURCE_REF: ${{ inputs.source_ref }}
         run: |
+          echo "source: ${SOURCE_REPO} @ ${SOURCE_REF}"
           curl -fL --retry 5 --retry-delay 5 -o src.tar.gz \
-            "https://codeload.github.com/${{ github.repository }}/tar.gz/${{ github.sha }}"
+            "https://codeload.github.com/${SOURCE_REPO}/tar.gz/${SOURCE_REF}"
           ls -lh src.tar.gz
           tar -xzf src.tar.gz --strip-components=1
           rm -f src.tar.gz
           rm -rf out
+          echo "--- sanity: KernelSU wiring in tree ---"
+          grep -n "kernelsu" drivers/Makefile drivers/Kconfig || true
+          if ! grep -q "kernelsu" drivers/Makefile || ! grep -q "kernelsu" drivers/Kconfig; then
+            echo "ERROR: 该分支源码树没有 KernelSU 接线（drivers/Makefile / drivers/Kconfig）。请用 source_ref=16-ksun_susfs，不要用 16"
+            exit 1
+          fi
+          if [ ! -f arch/arm64/configs/cepheus_stock_defconfig ]; then
+            echo "ERROR: 找不到 arch/arm64/configs/cepheus_stock_defconfig"
+            exit 1
+          fi
           echo "--- fix host tool link vars (4.14 Makefile.host uses HOSTLOADLIBES_) ---"
           grep -rl "HOSTLDLIBS_" scripts/ 2>/dev/null | tee /tmp/hostldlibs.txt || true
           if [ -s /tmp/hostldlibs.txt ]; then
